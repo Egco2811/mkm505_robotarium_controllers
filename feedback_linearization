@@ -1,0 +1,154 @@
+import numpy as np
+
+
+WHEEL_RADIUS = 0.016
+BASE_LENGTH = 0.11
+MAX_WHEEL_LIN_SPEED = 0.2
+TIME_STEP = 0.033
+
+
+def wrap_angle(a):
+    return np.arctan2(np.sin(a), np.cos(a))
+
+
+def max_omega_for_v(v):
+    return 2.0 * (MAX_WHEEL_LIN_SPEED - abs(v)) / BASE_LENGTH
+
+class ClosedPath:
+    def __init__(self, fn, name, n=6000, window_m=0.15):
+        self.name = name
+        t = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
+        p = fn(t)
+        dp = (np.roll(p, -1, axis=1) - np.roll(p, 1, axis=1)) / 2.0
+        ddp = np.roll(p, -1, axis=1) - 2.0 * p + np.roll(p, 1, axis=1)
+        self.pts = p
+        self.heading = np.arctan2(dp[1], dp[0])
+        speed = np.hypot(dp[0], dp[1])
+        self.kappa = (dp[0] * ddp[1] - dp[1] * ddp[0]) / speed ** 3
+        seg = np.hypot(*(np.roll(p, -1, axis=1) - p))
+        self.s = np.concatenate([[0.0], np.cumsum(seg)[:-1]])
+        self.length = seg.sum()
+        self.n = n
+        self.window = max(5, int(window_m / (self.length / n)))
+        self._idx = None
+        self._laps = 0
+
+    def reset(self):
+        self._idx = None
+        self._laps = 0
+
+    def project(self, x, y, th):
+        if self._idx is None:
+            cand = np.arange(self.n)
+        else:
+            cand = (self._idx + np.arange(-self.window, self.window + 1)) % self.n
+        dx = x - self.pts[0, cand]
+        dy = y - self.pts[1, cand]
+        k = cand[np.argmin(dx * dx + dy * dy)]
+        if self._idx is not None:
+            if self._idx > 0.8 * self.n and k < 0.2 * self.n:
+                self._laps += 1
+            elif self._idx < 0.2 * self.n and k > 0.8 * self.n:
+                self._laps -= 1
+        self._idx = k
+        hp = self.heading[k]
+        ex, ey = x - self.pts[0, k], y - self.pts[1, k]
+        d = -np.sin(hp) * ex + np.cos(hp) * ey
+        th_e = wrap_angle(th - hp)
+        s_total = self.s[k] + self._laps * self.length
+        return s_total, d, th_e, self.kappa[k], self.pts[0, k], self.pts[1, k]
+
+
+
+class FLPathFollower:
+    COS_MIN = 0.1
+
+    def __init__(self, path, v_des=0.1, wn=1.0, zeta=1.0, clip=True):
+        self.path = path
+        self.v = v_des
+        self.k1 = wn ** 2
+        self.k2 = 2.0 * zeta * wn
+        self.clip = clip
+
+    def __call__(self, pose):
+        x, y, th = pose
+        s, d, th_e, kap, px, py = self.path.project(x, y, th)
+        v = self.v
+        c = np.cos(th_e)
+        c_safe = np.sign(c if c != 0 else 1.0) * max(abs(c), self.COS_MIN)
+        s_dot = v * c / (1.0 - kap * d)
+        d_dot = v * np.sin(th_e)
+        u = -self.k1 * d - self.k2 * d_dot
+        w_fl = kap * s_dot + u / (v * c_safe)
+        w_max = max_omega_for_v(v)
+        w = float(np.clip(w_fl, -w_max, w_max)) if self.clip else w_fl
+        info = dict(s=s, d=d, th_e=th_e, kappa=kap, px=px, py=py,
+                    w_fl=w_fl, saturated=abs(w_fl) > w_max)
+        return np.array([v, w]), info
+
+
+
+def run_experiment(path, init_pose, duration=60.0, v_des=0.1, wn=1.0, zeta=1.0,
+                   show_figure=False, fast=True, skip_init=True, disturbance=None,
+                   seed=0):
+    import rps.robotarium as robotarium
+
+    rng = np.random.default_rng(seed)
+    path.reset()
+    ctrl = FLPathFollower(path, v_des=v_des, wn=wn, zeta=zeta)
+    ic = np.asarray(init_pose, dtype=float).reshape(3, 1)
+    r = robotarium.Robotarium(number_of_robots=1, show_figure=show_figure,
+                              initial_conditions=ic, sim_in_real_time=not fast,
+                              skip_initialization=skip_init)
+    if show_figure:
+        ax = getattr(r, "_axes_handle", None)
+        if ax is not None:
+            ax.plot(np.append(path.pts[0], path.pts[0, 0]),
+                    np.append(path.pts[1], path.pts[1, 0]), "k--", lw=1)
+
+    dist = disturbance or {}
+    r_scale = dist.get("wheel_radius_scale", 1.0)
+    l_scale = dist.get("base_length_scale", 1.0)
+    pos_noise = dist.get("pos_noise", 0.0)
+    ang_noise = dist.get("ang_noise", 0.0)
+    delay = int(dist.get("delay_steps", 0))
+    cmd_buffer = [np.zeros(2)] * delay
+
+    steps = int(duration / TIME_STEP)
+    keys = ["t", "x", "y", "th", "s", "d", "th_e", "kappa", "px", "py",
+            "v", "w", "w_fl", "saturated"]
+    log = {k: [] for k in keys}
+
+    for i in range(steps):
+        pose = r.get_poses()[:, 0]
+        meas = pose + np.array([rng.normal(0, pos_noise), rng.normal(0, pos_noise),
+                                rng.normal(0, ang_noise)])
+        cmd, info = ctrl(meas)
+        s, d, th_e, kap, px, py = info["s"], info["d"], info["th_e"], info["kappa"], info["px"], info["py"]
+        if pos_noise or ang_noise:
+            hp = path.heading[path._idx]
+            ex, ey = pose[0] - path.pts[0, path._idx], pose[1] - path.pts[1, path._idx]
+            d = -np.sin(hp) * ex + np.cos(hp) * ey
+            th_e = wrap_angle(pose[2] - hp)
+        cmd_buffer.append(cmd)
+        applied = cmd_buffer.pop(0)
+        applied = np.array([r_scale * applied[0], r_scale / l_scale * applied[1]])
+        r.set_velocities(np.arange(1), applied.reshape(2, 1))
+        r.step()
+
+        for k, val in zip(keys, [i * TIME_STEP, pose[0], pose[1], pose[2], s, d, th_e,
+                                 kap, px, py, cmd[0], cmd[1], info["w_fl"],
+                                 info["saturated"]]):
+            log[k].append(val)
+
+    if not fast or show_figure:
+        r.debug()
+    return {k: np.asarray(v) for k, v in log.items()}
+
+
+if __name__ == "__main__":
+    path = ellipse_path()
+    log = run_experiment(path, init_pose=[1.45, -0.3, np.pi / 2 + np.pi / 4],
+                         duration=60.0, show_figure=True, fast=False, skip_init=False)
+    np.save("fl_log.npy", log, allow_pickle=True)
+    print(f"Son 20 s RMS yanal hata: {1000 * np.sqrt(np.mean(log['d'][-600:] ** 2)):.1f} mm")
